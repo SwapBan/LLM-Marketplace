@@ -5,10 +5,13 @@ Auth is a placeholder: the client sends an `X-User` header with a username.
 """
 import re
 import sqlite3
+import threading
 from contextlib import closing
 from pathlib import Path
 
 import httpx
+
+import trainer
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -44,8 +47,16 @@ def init_db():
             CREATE TABLE IF NOT EXISTS purchases(
                 id INTEGER PRIMARY KEY, buyer TEXT, listing_id INTEGER,
                 UNIQUE(buyer, listing_id));
+            CREATE TABLE IF NOT EXISTS training_jobs(
+                id INTEGER PRIMARY KEY, owner TEXT, model_id INTEGER, bank_id INTEGER,
+                base_model TEXT, epochs INTEGER, status TEXT DEFAULT 'queued',
+                logs TEXT DEFAULT '', metrics TEXT, adapter_uri TEXT, provider TEXT);
             """
         )
+        try:  # migrate databases created before the provider column existed
+            c.execute("ALTER TABLE training_jobs ADD COLUMN provider TEXT")
+        except sqlite3.OperationalError:
+            pass
 
 
 init_db()
@@ -105,6 +116,55 @@ class QueryIn(BaseModel):
     question: str
 
 
+class TrainIn(BaseModel):
+    name: str
+    bank_id: int
+    base_model: str = "qwen2.5:0.5b"
+    epochs: int = 1
+
+
+# ---------- training jobs ----------
+@app.get("/train/bases")
+def train_bases():
+    return list(trainer.ALLOWED_BASES)
+
+
+@app.post("/train")
+def start_training(t: TrainIn, u: str = Depends(user)):
+    if t.base_model not in trainer.ALLOWED_BASES:
+        raise HTTPException(400, f"Base model must be one of {list(trainer.ALLOWED_BASES)}")
+    if not 1 <= t.epochs <= 5:
+        raise HTTPException(400, "epochs must be 1-5")
+    with closing(db()) as c:
+        if not c.execute("SELECT 1 FROM banks WHERE id=? AND owner=?", (t.bank_id, u)).fetchone():
+            raise HTTPException(404, "Bank not found")
+        if not c.execute("SELECT 1 FROM chunks WHERE bank_id=?", (t.bank_id,)).fetchone():
+            raise HTTPException(400, "Bank has no documents")
+        cur = c.execute(
+            "INSERT INTO models(owner,bank_id,name,base_model,system_prompt,status) "
+            "VALUES(?,?,?,?,?,'training')",
+            (u, t.bank_id, t.name, t.base_model, "Answer using only the provided context."),
+        )
+        model_id = cur.lastrowid
+        cur = c.execute(
+            "INSERT INTO training_jobs(owner,model_id,bank_id,base_model,epochs) VALUES(?,?,?,?,?)",
+            (u, model_id, t.bank_id, t.base_model, t.epochs),
+        )
+        job_id = cur.lastrowid
+        c.commit()
+    threading.Thread(target=trainer.run_job, args=(job_id, db), daemon=True).start()
+    return {"job_id": job_id, "model_id": model_id}
+
+
+@app.get("/train/{job_id}")
+def job_status(job_id: int, u: str = Depends(user)):
+    with closing(db()) as c:
+        row = c.execute("SELECT * FROM training_jobs WHERE id=? AND owner=?", (job_id, u)).fetchone()
+    if not row:
+        raise HTTPException(404, "Job not found")
+    return dict(row)
+
+
 # ---------- knowledge banks ----------
 @app.post("/banks")
 def create_bank(b: BankIn, u: str = Depends(user)):
@@ -160,6 +220,8 @@ def publish(l: ListingIn, u: str = Depends(user)):
         m = c.execute("SELECT * FROM models WHERE id=? AND owner=?", (l.model_id, u)).fetchone()
         if not m:
             raise HTTPException(404, "Model not found")
+        if m["status"] != "ready":
+            raise HTTPException(409, f"Model is {m['status']}, not ready")
         try:
             cur = c.execute(
                 "INSERT INTO listings(model_id,title,description,price_cents) VALUES(?,?,?,?)",

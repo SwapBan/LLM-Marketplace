@@ -63,7 +63,7 @@
   .card h3 { margin: 0 0 .8rem; font-size: 1rem; }
   .step { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 50%;
     background: var(--c); color: #0b0d14; font-size: .8rem; font-weight: 700; margin-right: .5rem; }
-  input, textarea { background: #0d101c; border: 1px solid var(--line); color: var(--text);
+  input, textarea, select { background: #0d101c; border: 1px solid var(--line); color: var(--text);
     border-radius: 8px; padding: .55rem .7rem; font: inherit; margin: .2rem .2rem .2rem 0; }
   input:focus, textarea:focus { outline: none; border-color: var(--c); }
   textarea { width: 100%; height: 90px; }
@@ -173,8 +173,12 @@
     <div class="card">
       <h3><span class="step">2</span>Train</h3>
       <input id="modelName" placeholder="Model name">
-      <input id="baseModel" value="qwen2.5:0.5b">
-      <button class="act" onclick="createModel()">Train</button>
+      <select id="baseModel"></select>
+      <input id="epochs" type="number" min="1" max="5" value="1" title="Epochs" style="width:70px">
+      <button class="act" onclick="startTraining()">Fine-tune (LoRA)</button>
+      <button class="act" onclick="createModel()" style="background:transparent;color:var(--c);border:1px solid var(--c)">Quick RAG only</button>
+      <div id="jobStatus" style="margin-top:.5rem;color:var(--muted)"></div>
+      <pre id="jobLogs"></pre>
     </div>
     <div class="card">
       <h3><span class="step">3</span>Publish to marketplace</h3>
@@ -227,6 +231,24 @@ async function createModel() {
   });
   if (d) $("modelId").value = d.id;
 }
+async function startTraining() {
+  const d = await api("/train", "POST", {
+    name: $("modelName").value, bank_id: +$("bankId").value,
+    base_model: $("baseModel").value, epochs: +$("epochs").value,
+  });
+  if (!d) return;
+  $("modelId").value = d.model_id;
+  const timer = setInterval(async () => {
+    const j = await api(`/train/${d.job_id}`);
+    if (!j) return clearInterval(timer);
+    $("jobStatus").textContent = `Job #${j.id}: ${j.status}${j.provider ? " (" + j.provider + ")" : ""}`;
+    $("jobLogs").textContent = j.logs;
+    if (j.status === "succeeded" || j.status === "failed") clearInterval(timer);
+  }, 2000);
+}
+fetch("/train/bases").then(r => r.json()).then(b =>
+  $("baseModel").innerHTML = b.map(x => `<option>${x}</option>`).join(""));
+
 async function publish() {
   const d = await api("/listings", "POST", {
     model_id: +$("modelId").value, title: $("title").value, price_cents: +$("price").value,
